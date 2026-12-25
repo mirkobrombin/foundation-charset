@@ -1,0 +1,219 @@
+package charset
+
+import octets
+import std.parse
+import std.text
+
+// How the bytes of a set of characters are built.
+enum kind {
+    Single
+    Utf8
+    Utf16(isBig bool)
+    User
+    Replacement
+    Chinese(isOld bool)
+    Big5
+    EucJp
+    ShiftJis
+    Iso2022
+    Korean
+}
+
+// A way to write characters as bytes. Take one with `Find`.
+struct Charset {
+    // Holds the name, such as `windows-1252`.
+    Name String
+    kind kind
+    // Holds which table it uses, when it has one byte for each character.
+    table u64
+
+    // Returns another one for the same characters.
+    fn Copy(self) Charset {
+        Charset {
+            Name = text.Copy(self.Name)
+            kind = copyKind(self.kind)
+            table = self.table
+        }
+    }
+}
+
+fn copyKind(kind kind) kind {
+    match kind {
+        Single: .Single
+        Utf8: .Utf8
+        Utf16(isBig): .Utf16(isBig = isBig)
+        User: .User
+        Replacement: .Replacement
+        Chinese(isOld): .Chinese(isOld = isOld)
+        Big5: .Big5
+        EucJp: .EucJp
+        ShiftJis: .ShiftJis
+        Iso2022: .Iso2022
+        Korean: .Korean
+    }
+}
+
+fn kindOf(number u64) kind {
+    if number < 6 return firstKind(number)
+    if number < 9 return chineseKind(number)
+    if number == 9 return .EucJp
+    if number == 10 return .ShiftJis
+    if number == 11 return .Iso2022
+    .Korean
+}
+
+fn firstKind(number u64) kind {
+    if number == 1 return .Utf8
+    if number == 2 return .Utf16(isBig = false)
+    if number == 3 return .Utf16(isBig = true)
+    if number == 4 return .User
+    if number == 5 return .Replacement
+    .Single
+}
+
+fn chineseKind(number u64) kind {
+    if number == 8 return .Big5
+    .Chinese(isOld = number == 6)
+}
+
+// Returns the characters of UTF-8.
+fn Utf8() Charset {
+    Charset { Name = "UTF-8" kind = .Utf8 table = 0 }
+}
+
+// Finds a set of characters by one of its names, as they stand in web pages
+// and letters. Capital letters and spaces around it do not matter. As browsers
+// do, it reads `latin1` and `ascii` as `windows-1252`, which has more
+// characters in the places that are free there.
+fn Find(label String) Option<Charset> {
+    const name = tidy(label)
+    if name.IsEmpty() return .None
+    var wanted = octets.FromText("/")
+    wanted.Add(name)
+    wanted.AddText("=")
+    const all = octets.FromText(labels())
+    const start = all.FindPart(wanted, 0) else {
+        return .None
+    }
+    var from = start + wanted.Len()
+    const first = upTo(all, &from, 61)
+    const second = upTo(all, &from, 61)
+    const third = upTo(all, &from, 47)
+    const number = parse.U64(second) else {
+        return .None
+    }
+    const table = parse.U64(third) else {
+        return .None
+    }
+    .Some(Charset { Name = first kind = kindOf(number) table = table })
+}
+
+// Reads up to a sign, and goes on behind it.
+fn upTo(all octets.Octets, &from usize, sign u64) String {
+    const end = all.Find(sign, from) else {
+        return ""
+    }
+    const out = all.Part(from, end).Text() else {
+        return ""
+    }
+    from = end + 1
+    out
+}
+
+// Makes letters small and drops the spaces around. A label with a sign that
+// none has is no label.
+fn tidy(label String) octets.Octets {
+    const data = octets.FromText(label)
+    var from usize = 0
+    var end = data.Len()
+    while from < end && isSpace(data.At(from)) {
+        from += 1
+    }
+    while end > from && isSpace(data.At(end - 1)) {
+        end -= 1
+    }
+    var out = octets.New()
+    var at = from
+    while at < end {
+        const code = data.At(at)
+        if code == 47 || code == 61 return octets.New()
+        out.Push(small(code))
+        at += 1
+    }
+    out
+}
+
+fn isSpace(code u64) bool {
+    code == 32 || code == 9 || code == 10 || code == 12 || code == 13
+}
+
+fn small(code u64) u64 {
+    if code >= 65 && code <= 90 return code + 32
+    code
+}
+
+// What a mark at the start of bytes says about them.
+struct Mark {
+    // Holds the set of characters.
+    Charset Charset
+    // Holds how many bytes the mark takes.
+    Size usize
+}
+
+// Looks for the mark that some texts start with, which tells that they are
+// UTF-8 or UTF-16. It is stronger than any other sign.
+fn Sniff(data octets.Octets) Option<Mark> {
+    if data.Len() >= 3 && data.Big(0, 3) == 15711167 {
+        return .Some(Mark { Charset = Utf8() Size = 3 })
+    }
+    if data.Len() < 2 return .None
+    const start = data.Big(0, 2)
+    if start != 65279 && start != 65534 return .None
+    const isBig = start == 65279
+    .Some(Mark {
+        Charset = Charset {
+            Name = wideName(isBig)
+            kind = .Utf16(isBig = isBig)
+            table = 0
+        }
+        Size = 2
+    })
+}
+
+fn wideName(isBig bool) String {
+    if isBig return "UTF-16BE"
+    "UTF-16LE"
+}
+
+fn symbolValue(code u64) u64 {
+    if code >= 97 return code - 71
+    if code == 95 return 63
+    if code >= 65 return code - 65
+    if code >= 48 return code + 4
+    62
+}
+
+// Returns the number at a place of a table, or 0 behind its end.
+fn numberAt(table octets.Octets, at u64) u64 {
+    const start = usize.From(at) * 3
+    if start + 3 > table.Len() return 0
+    const high = symbolValue(table.At(start)) * 4096
+    const middle = symbolValue(table.At(start + 1)) * 64
+    high + middle + symbolValue(table.At(start + 2))
+}
+
+fn tableOf(charset Charset) octets.Octets {
+    match charset.kind {
+        Single: {
+            const start = usize.From(charset.table) * 384
+            singles().Part(start, start + 384)
+        }
+        Chinese(isOld): chinese()
+        Big5: big5()
+        EucJp: jis0208()
+        ShiftJis: jis0208()
+        Iso2022: jis0208()
+        Korean: korean()
+        _: octets.New()
+    }
+}

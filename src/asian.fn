@@ -1,0 +1,236 @@
+package charset
+
+// The parts that read characters of two and more bytes.
+methods Decoder {
+    // Starts a character with a byte, or notes a fault.
+    fn lead(&self, byte u64, isLead bool) void {
+        if byte < 128 {
+            self.push(byte)
+            return
+        }
+        if isLead {
+            self.first = byte
+            return
+        }
+        self.fault()
+    }
+
+    fn stepKorean(&self, byte u64) void {
+        if self.first == 0 {
+            self.lead(byte, isWithin(byte, 129, 254))
+            return
+        }
+        const lead = self.first - 129
+        self.first = 0
+        var code u64 = 0
+        if isWithin(byte, 65, 254) {
+            code = numberAt(self.table, lead * 190 + byte - 65)
+        }
+        self.settle(code, byte)
+    }
+
+    fn stepBig5(&self, byte u64) void {
+        if self.first == 0 {
+            self.lead(byte, isWithin(byte, 129, 254))
+            return
+        }
+        const lead = self.first - 129
+        self.first = 0
+        var place u64 = 65535
+        if isWithin(byte, 64, 126) {
+            place = lead * 157 + byte - 64
+        }
+        if isWithin(byte, 161, 254) {
+            place = lead * 157 + byte - 98
+        }
+        if self.pushDouble(place) return
+        self.settle(numberAt(self.table, place), byte)
+    }
+
+    // Four places stand for a letter with a mark behind it.
+    fn pushDouble(&self, place u64) bool {
+        const isFirst = place == 1133 || place == 1135
+        if !isFirst && place != 1164 && place != 1166 return false
+        if isFirst {
+            self.push(202)
+        } else {
+            self.push(234)
+        }
+        if place == 1133 || place == 1164 {
+            self.push(772)
+        } else {
+            self.push(780)
+        }
+        true
+    }
+
+    fn stepShiftJis(&self, byte u64) void {
+        if self.first == 0 {
+            self.startShiftJis(byte)
+            return
+        }
+        var lead = self.first - 129
+        if self.first >= 160 {
+            lead = self.first - 193
+        }
+        self.first = 0
+        var place u64 = 65535
+        if isWithin(byte, 64, 126) {
+            place = lead * 188 + byte - 64
+        }
+        if isWithin(byte, 128, 252) {
+            place = lead * 188 + byte - 65
+        }
+        // These are for characters that people make on their own.
+        if isWithin(place, 8836, 10715) {
+            self.push(57344 + place - 8836)
+            return
+        }
+        self.settle(numberAt(self.table, place), byte)
+    }
+
+    fn startShiftJis(&self, byte u64) void {
+        if byte <= 128 {
+            self.push(byte)
+            return
+        }
+        if isWithin(byte, 161, 223) {
+            self.push(65377 + byte - 161)
+            return
+        }
+        const isLow = isWithin(byte, 129, 159)
+        self.lead(byte, isLow || isWithin(byte, 224, 252))
+    }
+
+    fn stepEucJp(&self, byte u64) void {
+        const lead = self.first
+        if lead == 0 {
+            const isSign = byte == 142 || byte == 143
+            self.lead(byte, isSign || isWithin(byte, 161, 254))
+            return
+        }
+        const isLetter = isWithin(byte, 161, 254)
+        if lead == 142 && isWithin(byte, 161, 223) {
+            self.first = 0
+            self.push(65377 + byte - 161)
+            return
+        }
+        if lead == 143 && isLetter {
+            self.isMore = true
+            self.first = byte
+            return
+        }
+        var code u64 = 0
+        if isLetter && lead >= 161 {
+            code = self.japanese((lead - 161) * 94 + byte - 161)
+        }
+        self.rest()
+        self.settle(code, byte)
+    }
+
+    fn japanese(&self, place u64) u64 {
+        if !self.isMore return numberAt(self.table, place)
+        if self.more.IsEmpty() {
+            self.more = jis0212()
+        }
+        numberAt(self.more, place)
+    }
+
+    fn stepChinese(&self, byte u64) void {
+        if self.third > 0 {
+            self.fourth(byte)
+            return
+        }
+        if self.second > 0 {
+            if isWithin(byte, 129, 254) {
+                self.third = byte
+                return
+            }
+            const second = self.second
+            self.rest()
+            self.back.Push(byte)
+            self.back.Push(second)
+            self.fault()
+            return
+        }
+        if self.first > 0 {
+            self.trail(byte)
+            return
+        }
+        if byte == 128 {
+            self.push(8364)
+            return
+        }
+        self.lead(byte, isWithin(byte, 129, 254))
+    }
+
+    fn trail(&self, byte u64) void {
+        if isWithin(byte, 48, 57) {
+            self.second = byte
+            return
+        }
+        const lead = self.first - 129
+        self.first = 0
+        var place u64 = 65535
+        if isWithin(byte, 64, 126) {
+            place = lead * 190 + byte - 64
+        }
+        if isWithin(byte, 128, 254) {
+            place = lead * 190 + byte - 65
+        }
+        self.settle(numberAt(self.table, place), byte)
+    }
+
+    fn fourth(&self, byte u64) void {
+        const first = self.first
+        const second = self.second
+        const third = self.third
+        self.rest()
+        if !isWithin(byte, 48, 57) {
+            self.back.Push(byte)
+            self.back.Push(third)
+            self.back.Push(second)
+            self.fault()
+            return
+        }
+        const high = (first - 129) * 12600 + (second - 48) * 1260
+        self.settle(rangeCode(high + (third - 129) * 10 + byte - 48), 255)
+    }
+}
+
+// Returns the character at a place among those with four bytes, or 0.
+fn rangeCode(place u64) u64 {
+    if place > 1237575 || isWithin(place, 39420, 188999) return 0
+    if place == 7457 return 59335
+    const all = ranges()
+    if place >= 189000 return place - 189000 + 65536
+    var low u64 = 0
+    var high = u64.From(all.Len()) / 6
+    while high - low > 1 {
+        const middle = (low + high) / 2
+        if numberAt(all, middle * 2) <= place {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    numberAt(all, low * 2 + 1) + place - numberAt(all, low * 2)
+}
+
+// Returns the place of a character among those with four bytes.
+fn rangePlace(code u64) u64 {
+    if code == 59335 return 7457
+    if code >= 65536 return code - 65536 + 189000
+    const all = ranges()
+    var low u64 = 0
+    var high = u64.From(all.Len()) / 6
+    while high - low > 1 {
+        const middle = (low + high) / 2
+        if numberAt(all, middle * 2 + 1) <= code {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    numberAt(all, low * 2) + code - numberAt(all, low * 2 + 1)
+}

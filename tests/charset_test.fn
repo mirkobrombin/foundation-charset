@@ -1,0 +1,184 @@
+package charset
+
+import octets
+import std.fs
+import std.text
+
+fn hex(words String) octets.Octets {
+    const out = octets.FromHex(words) else {
+        panic("no bytes")
+    }
+    out
+}
+
+fn found(label String) Charset {
+    const out = Find(label) else {
+        panic("no charset " + label)
+    }
+    out
+}
+
+fn nameOfLabel(label String) String {
+    const out = Find(label) else {
+        return ""
+    }
+    text.Copy(out.Name)
+}
+
+test "labels" {
+    expect(nameOfLabel("utf8") == "UTF-8")
+    expect(nameOfLabel(" Latin1\n") == "windows-1252")
+    expect(nameOfLabel("US-ASCII") == "windows-1252")
+    expect(nameOfLabel("ks_c_5601-1987") == "EUC-KR")
+    expect(nameOfLabel("iso-8859-8-i") == "ISO-8859-8-I")
+    expect(nameOfLabel("UTF-16") == "UTF-16LE")
+    expect(nameOfLabel("csshiftjis") == "Shift_JIS")
+    expect(nameOfLabel("") == "")
+    expect(nameOfLabel("utf-9") == "")
+    expect(nameOfLabel("utf8=UTF-8") == "")
+    expect(nameOfLabel("/utf8") == "")
+}
+
+test "marks" {
+    const plain = Sniff(hex("efbbbf41")) else {
+        panic("no mark")
+    }
+    expect(plain.Charset.Name == "UTF-8")
+    expect(plain.Size == 3)
+    const big = Sniff(hex("feff0041")) else {
+        panic("no mark")
+    }
+    expect(big.Charset.Name == "UTF-16BE")
+    expect(big.Size == 2)
+    const little = Sniff(hex("fffe4100")) else {
+        panic("no mark")
+    }
+    expect(little.Charset.Name == "UTF-16LE")
+    expect(Sniff(hex("fe")).IsNone())
+    expect(Sniff(hex("4142")).IsNone())
+}
+
+struct line {
+    kind String
+    name String
+    data octets.Octets
+    words octets.Octets
+}
+
+fn cut(all octets.Octets, &from usize, sign u64) String {
+    const end = all.Find(sign, from) else {
+        panic("the line is not whole")
+    }
+    const out = all.Part(from, end).Text() else {
+        panic("no words")
+    }
+    from = end + 1
+    out
+}
+
+fn lineAt(all octets.Octets, &from usize) line {
+    const kind = cut(all, &from, 32)
+    const name = cut(all, &from, 32)
+    const data = cut(all, &from, 32)
+    const words = cut(all, &from, 10)
+    line { kind = kind name = name data = hex(data) words = hex(words) }
+}
+
+fn wordsOf(data octets.Octets) String {
+    const out = data.Text() else {
+        panic("no words")
+    }
+    out
+}
+
+fn check(line line) void {
+    const charset = found(line.name)
+    if line.kind == "e" {
+        const got = EncodeForHtml(wordsOf(line.words), charset)
+        expect(got.Hex() == line.data.Hex())
+        return
+    }
+    const all = Decode(line.data, charset)
+    expect(all.Text == wordsOf(line.words))
+    // The same one byte after another.
+    var decoder = NewDecoder(charset)
+    var out = ""
+    var at usize = 0
+    while at < line.data.Len() {
+        decoder.Add(line.data.Part(at, at + 1))
+        out += decoder.Take()
+        at += 1
+    }
+    decoder.Finish()
+    out += decoder.Take()
+    expect(out == all.Text)
+    expect(decoder.Faults == all.Faults)
+}
+
+test "vectors" {
+    const read = fs.ReadTextSync("testdata/vectors.txt", 1048576) else {
+        panic("no vectors")
+    }
+    const all = octets.FromText(read)
+    var from usize = 0
+    var count = 0
+    while from < all.Len() {
+        check(lineAt(all, &from))
+        count += 1
+    }
+    expect(count > 600)
+}
+
+test "faults are counted" {
+    const got = Decode(hex("41ff42c3"), Utf8())
+    expect(got.Faults == 2)
+    expect(octets.FromText(got.Text).Hex() == "41efbfbd42efbfbd")
+    expect(Decode(hex("e282ac"), Utf8()).Faults == 0)
+}
+
+test "wide characters" {
+    const big = found("utf-16be")
+    const words = wordsOf(hex("41f09f9880"))
+    const out = Encode(words, big) else {
+        panic("no bytes")
+    }
+    expect(out.Hex() == "0041d83dde00")
+    const back = Decode(out, big)
+    expect(back.Text == words)
+    const little = Encode(words, found("utf-16")) else {
+        panic("no bytes")
+    }
+    expect(little.Hex() == "41003dd800de")
+}
+
+test "characters without bytes" {
+    const latin = found("latin1")
+    const words = wordsOf(hex("61e4b8ad62"))
+    expect(Encode(words, latin).IsNone())
+    expect(EncodeForHtml(words, latin).Hex() == "61262332303031333b62")
+    var encoder = NewEncoder(latin)
+    encoder.Add(words)
+    expect(encoder.Missing == 1)
+    expect(encoder.Finish().Hex() == "6162")
+}
+
+test "a text that is not safe to read is one fault" {
+    const got = Decode(hex("41424344"), found("iso-2022-cn"))
+    expect(got.Faults == 1)
+    expect(octets.FromText(got.Text).Hex() == "efbfbd")
+    const out = Encode("a", found("hz-gb-2312")) else {
+        panic("no bytes")
+    }
+    expect(out.Hex() == "61")
+}
+
+test "modes end with the text" {
+    const japanese = found("iso-2022-jp")
+    const out = Encode(wordsOf(hex("e697a5")), japanese) else {
+        panic("no bytes")
+    }
+    expect(out.Hex() == "1b2442467c1b2842")
+    const back = Decode(out, japanese)
+    expect(back.Faults == 0)
+    expect(octets.FromText(back.Text).Hex() == "e697a5")
+}

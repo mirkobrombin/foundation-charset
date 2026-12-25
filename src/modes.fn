@@ -1,0 +1,175 @@
+package charset
+
+// What the next byte of a text in ISO-2022-JP belongs to.
+enum mode {
+    Ascii
+    // Two signs differ from ASCII.
+    Roman
+    Katakana
+    Lead
+    Trail
+    // A change of the mode has begun.
+    Start
+    Change
+}
+
+// The part that reads ISO-2022-JP, which changes between tables.
+methods Decoder {
+    fn stepModes(&self, byte u64) void {
+        match self.mode {
+            Ascii: self.stepAscii(byte, false)
+            Roman: self.stepAscii(byte, true)
+            Katakana: self.stepKatakana(byte)
+            Lead: self.stepLead(byte)
+            Trail: self.stepTrail(byte)
+            Start: self.stepStart(byte)
+            Change: self.stepChange(byte)
+        }
+    }
+
+    fn stepAscii(&self, byte u64, isRoman bool) void {
+        if byte == 27 {
+            self.mode = .Start
+            return
+        }
+        self.isFresh = false
+        if byte > 127 || byte == 14 || byte == 15 {
+            self.fault()
+            return
+        }
+        if isRoman && byte == 92 {
+            self.push(165)
+            return
+        }
+        if isRoman && byte == 126 {
+            self.push(8254)
+            return
+        }
+        self.push(byte)
+    }
+
+    fn stepKatakana(&self, byte u64) void {
+        if byte == 27 {
+            self.mode = .Start
+            return
+        }
+        self.isFresh = false
+        if isWithin(byte, 33, 95) {
+            self.push(65377 + byte - 33)
+            return
+        }
+        self.fault()
+    }
+
+    fn stepLead(&self, byte u64) void {
+        if byte == 27 {
+            self.mode = .Start
+            return
+        }
+        self.isFresh = false
+        if isWithin(byte, 33, 126) {
+            self.first = byte
+            self.mode = .Trail
+            return
+        }
+        self.fault()
+    }
+
+    fn stepTrail(&self, byte u64) void {
+        if byte == 27 {
+            self.mode = .Start
+            self.fault()
+            return
+        }
+        self.mode = .Lead
+        var code u64 = 0
+        if isWithin(byte, 33, 126) {
+            const place = (self.first - 33) * 94 + byte - 33
+            code = numberAt(self.table, place)
+        }
+        self.settle(code, 255)
+    }
+
+    fn stepStart(&self, byte u64) void {
+        if byte == 36 || byte == 40 {
+            self.first = byte
+            self.mode = .Change
+            return
+        }
+        self.back.Push(byte)
+        self.giveUp()
+    }
+
+    // The change was none, so its bytes stand for themselves.
+    fn giveUp(&self) void {
+        self.isFresh = false
+        self.mode = copyMode(self.base)
+        self.fault()
+    }
+
+    fn stepChange(&self, byte u64) void {
+        const before = self.first
+        self.first = 0
+        const next = modeOf(before, byte) else {
+            self.back.Push(byte)
+            self.back.Push(before)
+            self.giveUp()
+            return
+        }
+        self.mode = copyMode(next)
+        self.base = next
+        // Two changes without a character between them are a fault.
+        const wasFresh = self.isFresh
+        self.isFresh = true
+        if wasFresh {
+            self.fault()
+        }
+    }
+
+    fn finishModes(&self) void {
+        match self.mode {
+            Trail: self.fault()
+            Start: self.giveUp()
+            Change: {
+                const before = self.first
+                self.first = 0
+                self.back.Push(before)
+                self.giveUp()
+                self.stepBack()
+                self.finishTrail()
+            }
+            _: {}
+        }
+    }
+
+    // The byte that was read once more may have begun a character.
+    fn finishTrail(&self) void {
+        match self.mode {
+            Trail: self.fault()
+            _: {}
+        }
+    }
+}
+
+fn copyMode(mode mode) mode {
+    match mode {
+        Ascii: .Ascii
+        Roman: .Roman
+        Katakana: .Katakana
+        Lead: .Lead
+        Trail: .Trail
+        Start: .Start
+        Change: .Change
+    }
+}
+
+fn modeOf(first u64, second u64) Option<mode> {
+    if first == 36 {
+        if second == 64 || second == 66 return .Some(.Lead)
+        return .None
+    }
+    if second == 66 return .Some(.Ascii)
+    if second == 74 return .Some(.Roman)
+    if second == 73 return .Some(.Katakana)
+    .None
+}

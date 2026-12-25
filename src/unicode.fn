@@ -1,0 +1,119 @@
+package charset
+
+// The parts that read UTF-8 and UTF-16.
+methods Decoder {
+    // Here `first` holds the bits so far, with a one before them so that it is
+    // never zero, `second` how many bytes are missing, and `third` the least
+    // and the greatest next byte.
+    fn stepUtf8(&self, byte u64) void {
+        if self.second == 0 {
+            self.startUtf8(byte)
+            return
+        }
+        const low = self.third / 256
+        const high = self.third % 256
+        if !isWithin(byte, low, high) {
+            self.rest()
+            self.back.Push(byte)
+            self.fault()
+            return
+        }
+        self.first = self.first * 64 + byte - 128
+        self.second -= 1
+        self.third = 32959
+        if self.second == 0 {
+            const code = self.first % 2097152
+            self.rest()
+            self.push(code)
+        }
+    }
+
+    fn startUtf8(&self, byte u64) void {
+        if byte < 128 {
+            self.push(byte)
+            return
+        }
+        if !isWithin(byte, 194, 244) {
+            self.fault()
+            return
+        }
+        // From 128 to 191.
+        self.third = 32959
+        if byte < 224 {
+            self.open(byte - 192, 1)
+            return
+        }
+        if byte < 240 {
+            self.open(byte - 224, 2)
+        } else {
+            self.open(byte - 240, 3)
+        }
+        self.narrow(byte)
+    }
+
+    // Four first bytes allow less after them, for the rest would be too long,
+    // half of a pair, or behind the last character.
+    fn narrow(&self, byte u64) void {
+        if byte == 224 {
+            self.third = 41151
+        }
+        if byte == 237 {
+            self.third = 32927
+        }
+        if byte == 240 {
+            self.third = 37055
+        }
+        if byte == 244 {
+            self.third = 32911
+        }
+    }
+
+    // The one before the bits ends up above all that a character needs.
+    fn open(&self, bits u64, missing u64) void {
+        self.second = missing
+        self.first = 2097152 + bits
+    }
+
+    // Here `first` holds a byte and `second` the first half of a pair, both
+    // plus one.
+    fn stepWide(&self, byte u64, isBig bool) void {
+        if self.first == 0 {
+            self.first = byte + 1
+            return
+        }
+        const before = self.first - 1
+        self.first = 0
+        var unit = byte * 256 + before
+        if isBig {
+            unit = before * 256 + byte
+        }
+        if self.second > 0 {
+            self.stepPair(unit)
+            return
+        }
+        self.startPair(unit)
+    }
+
+    fn startPair(&self, unit u64) void {
+        if isWithin(unit, 55296, 56319) {
+            self.second = unit + 1
+            return
+        }
+        if isWithin(unit, 56320, 57343) {
+            self.fault()
+            return
+        }
+        self.push(unit)
+    }
+
+    fn stepPair(&self, unit u64) void {
+        const high = self.second - 1
+        self.second = 0
+        if isWithin(unit, 56320, 57343) {
+            self.push(65536 + (high - 55296) * 1024 + unit - 56320)
+            return
+        }
+        self.fault()
+        self.startPair(unit)
+    }
+}

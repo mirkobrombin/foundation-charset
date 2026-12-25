@@ -1,0 +1,209 @@
+package charset
+
+import octets
+
+// The characters that bytes stand for.
+struct Decoded {
+    // Holds the characters. Bytes that stand for none became U+FFFD.
+    Text String
+    // Counts the places where bytes stood for no character.
+    Faults u64
+}
+
+// Reads bytes as characters. A mark at the start is a character like others;
+// look for it with `Sniff` before.
+fn Decode(data octets.Octets, charset Charset) Decoded {
+    var decoder = NewDecoder(charset)
+    decoder.Add(data)
+    decoder.Finish()
+    Decoded { Text = decoder.Take() Faults = decoder.Faults }
+}
+
+// Reads bytes that come in pieces, which may end within a character.
+struct Decoder {
+    // Counts the places where bytes stood for no character.
+    Faults u64
+    kind kind
+    table octets.Octets
+    // Holds the table with more characters, once it is needed.
+    more octets.Octets
+    // Holds the bytes of a character that is not whole yet.
+    first u64
+    second u64
+    third u64
+    // Tells that a mark before the bytes chose the other table.
+    isMore bool
+    // Holds in which mode a text of ISO-2022-JP is, and to which one it goes
+    // back.
+    mode mode
+    base mode
+    isFresh bool
+    // Holds bytes that are read once more, the last one first.
+    back octets.Octets
+    out octets.Octets
+
+    // Reads the next bytes.
+    fn Add(&self, data octets.Octets) void {
+        const isPlain = self.isPlain()
+        var at usize = 0
+        while at < data.Len() {
+            const byte = data.At(at)
+            if isPlain && byte < 128 && self.isIdle() {
+                self.out.Push(byte)
+            } else {
+                self.step(byte)
+                self.stepBack()
+            }
+            at += 1
+        }
+    }
+
+    // Tells that no more bytes come, so that an open character is a fault.
+    fn Finish(&self) void {
+        match self.kind {
+            Iso2022: self.finishModes()
+            _: {
+                if !self.isIdle() {
+                    self.fault()
+                }
+            }
+        }
+        self.rest()
+        self.mode = .Ascii
+        self.base = .Ascii
+        self.isFresh = false
+    }
+
+    // Takes out the characters that were read so far.
+    fn Take(&self) String {
+        const out = replace self.out with octets.New()
+        const words = out.Text() else {
+            return ""
+        }
+        words
+    }
+
+    // Tells that bytes below 128 stand for themselves between characters.
+    fn isPlain(self) bool {
+        match self.kind {
+            Utf16(isBig): false
+            Iso2022: false
+            Replacement: false
+            _: true
+        }
+    }
+
+    fn isIdle(self) bool {
+        self.first == 0 && self.second == 0 && self.third == 0
+    }
+
+    fn rest(&self) void {
+        self.first = 0
+        self.second = 0
+        self.third = 0
+        self.isMore = false
+    }
+
+    fn fault(&self) void {
+        self.Faults += 1
+        self.push(65533)
+    }
+
+    fn push(&self, code u64) void {
+        pushCharacter(&self.out, code)
+    }
+
+    // Pushes what a table has, or notes a fault for nothing. A plain byte that
+    // is part of a fault stands for itself after all.
+    fn settle(&self, code u64, byte u64) void {
+        if code > 0 {
+            self.push(code)
+            return
+        }
+        if byte < 128 {
+            self.back.Push(byte)
+        }
+        self.fault()
+    }
+
+    fn stepBack(&self) void {
+        while !self.back.IsEmpty() {
+            const last = self.back.Len() - 1
+            const byte = self.back.At(last)
+            self.back.Resize(last, 0)
+            self.step(byte)
+        }
+    }
+
+    fn step(&self, byte u64) void {
+        match self.kind {
+            Single: self.stepSingle(byte)
+            Utf8: self.stepUtf8(byte)
+            Utf16(isBig): self.stepWide(byte, isBig)
+            User: self.push(byte + 63232)
+            Replacement: self.stepNothing()
+            Chinese(isOld): self.stepChinese(byte)
+            Big5: self.stepBig5(byte)
+            EucJp: self.stepEucJp(byte)
+            ShiftJis: self.stepShiftJis(byte)
+            Iso2022: self.stepModes(byte)
+            Korean: self.stepKorean(byte)
+        }
+    }
+
+    // All of the text is one fault, for it is not safe to read it.
+    fn stepNothing(&self) void {
+        if self.Faults == 0 {
+            self.fault()
+        }
+    }
+
+    fn stepSingle(&self, byte u64) void {
+        const code = numberAt(self.table, byte - 128)
+        self.settle(code, byte)
+    }
+}
+
+// Makes a reader for bytes that come in pieces.
+fn NewDecoder(charset Charset) Decoder {
+    Decoder {
+        Faults = 0
+        kind = copyKind(charset.kind)
+        table = tableOf(charset)
+        more = octets.New()
+        first = 0
+        second = 0
+        third = 0
+        isMore = false
+        mode = .Ascii
+        base = .Ascii
+        isFresh = false
+        back = octets.New()
+        out = octets.New()
+    }
+}
+
+// Adds a character as UTF-8.
+fn pushCharacter(&out octets.Octets, code u64) void {
+    if code < 128 {
+        out.Push(code)
+        return
+    }
+    if code < 2048 {
+        out.Push(192 + code / 64)
+        out.Push(128 + code % 64)
+        return
+    }
+    if code < 65536 {
+        out.Push(224 + code / 4096)
+    } else {
+        out.Push(240 + code / 262144)
+        out.Push(128 + code / 4096 % 64)
+    }
+    out.Push(128 + code / 64 % 64)
+    out.Push(128 + code % 64)
+}
+
+fn isWithin(value u64, low u64, high u64) bool {
+    value >= low && value <= high
+}

@@ -1,0 +1,448 @@
+package charset
+
+import octets
+import std.format
+import std.parse
+
+// Writes characters as bytes. Returns nothing when one of them has no bytes in
+// this set.
+fn Encode(words String, charset Charset) Option<octets.Octets> {
+    var encoder = NewEncoder(charset)
+    encoder.Add(words)
+    if encoder.Missing > 0 return .None
+    .Some(encoder.Finish())
+}
+
+// Writes characters as bytes, and those without bytes in this set as
+// `&#number;`, as browsers do in forms.
+fn EncodeForHtml(words String, charset Charset) octets.Octets {
+    var encoder = NewEncoder(charset)
+    encoder.MarksMissing = true
+    encoder.Add(words)
+    encoder.Finish()
+}
+
+// Writes characters that come in pieces. It is faster than `Encode` for many
+// short texts, because it keeps its table.
+struct Encoder {
+    // Counts the characters without bytes in this set.
+    Missing u64
+    // Tells to write such characters as `&#number;`. Otherwise they are left
+    // out.
+    MarksMissing bool
+    kind kind
+    // Holds two bytes for each character below 65536 that has a place in the
+    // table: the place plus one.
+    places octets.Octets
+    // Holds the same for the characters from 131072 on, which only one set
+    // has.
+    far octets.Octets
+    mode mode
+    out octets.Octets
+
+    // Writes the next characters.
+    fn Add(&self, words String) void {
+        const data = octets.FromText(words)
+        const isPlain = self.isPlain()
+        var at usize = 0
+        while at < data.Len() {
+            const byte = data.At(at)
+            if byte < 128 && isPlain {
+                self.out.Push(byte)
+                at += 1
+                continue
+            }
+            const size = sizeAt(byte)
+            self.write(codeAt(data, at, size))
+            at += size
+        }
+    }
+
+    // Takes out all bytes. The next character starts a new text.
+    fn Finish(&self) octets.Octets {
+        self.goTo(.Ascii)
+        const out = replace self.out with octets.New()
+        out
+    }
+
+    fn isPlain(self) bool {
+        match self.kind {
+            Utf16(isBig): false
+            Iso2022: false
+            _: true
+        }
+    }
+
+    fn write(&self, code u64) void {
+        if self.put(code) return
+        self.Missing += 1
+        if self.MarksMissing {
+            self.Add("&#" + format.U64(code) + ";")
+        }
+    }
+
+    // Writes a character, or returns false when it has no bytes.
+    fn put(&self, code u64) bool {
+        match self.kind {
+            Single: self.putSingle(code)
+            Utf8: {
+                pushCharacter(&self.out, code)
+                true
+            }
+            Utf16(isBig): {
+                self.putWide(code, isBig)
+                true
+            }
+            User: self.putUser(code)
+            Replacement: false
+            Chinese(isOld): self.putChinese(code, isOld)
+            Big5: self.putBig5(code)
+            EucJp: self.putEucJp(code)
+            ShiftJis: self.putShiftJis(code)
+            Iso2022: self.putModes(code)
+            Korean: self.putPair(code, 190, 129, 65)
+        }
+    }
+
+    // Returns the place of a character in the table plus one, or 0.
+    fn placeOf(self, code u64) u64 {
+        if code < 65536 return placeIn(self.places, code)
+        if !isWithin(code, 131072, 196607) return 0
+        placeIn(self.far, code - 131072)
+    }
+
+    fn putSingle(&self, code u64) bool {
+        const place = self.placeOf(code)
+        if place == 0 return false
+        self.out.Push(place + 127)
+        true
+    }
+
+    fn putUser(&self, code u64) bool {
+        if !isWithin(code, 63360, 63487) return false
+        self.out.Push(code - 63232)
+        true
+    }
+
+    fn putWide(&self, code u64, isBig bool) void {
+        if code < 65536 {
+            self.putUnit(code, isBig)
+            return
+        }
+        const rest = code - 65536
+        self.putUnit(55296 + rest / 1024, isBig)
+        self.putUnit(56320 + rest % 1024, isBig)
+    }
+
+    fn putUnit(&self, unit u64, isBig bool) void {
+        if isBig {
+            self.out.PushBig(unit, 2)
+        } else {
+            self.out.PushLittle(unit, 2)
+        }
+    }
+
+    // Writes a place as two bytes that count from these numbers.
+    fn putPair(&self, code u64, width u64, first u64, second u64) bool {
+        const place = self.placeOf(code)
+        if place == 0 return false
+        self.out.Push((place - 1) / width + first)
+        self.out.Push((place - 1) % width + second)
+        true
+    }
+
+    fn putBig5(&self, code u64) bool {
+        const place = self.placeOf(code)
+        if place == 0 return false
+        self.out.Push((place - 1) / 157 + 129)
+        const rest = (place - 1) % 157
+        self.out.Push(rest + startOf(rest, 64, 98))
+        true
+    }
+
+    fn putChinese(&self, code u64, isOld bool) bool {
+        // Its place in the table belongs to another one.
+        if code == 58853 return false
+        if isOld && code == 8364 {
+            self.out.Push(128)
+            return true
+        }
+        const old = oldChinese(code)
+        if old > 0 {
+            self.out.PushBig(old, 2)
+            return true
+        }
+        const place = self.placeOf(code)
+        if place > 0 {
+            self.out.Push((place - 1) / 190 + 129)
+            const rest = (place - 1) % 190
+            self.out.Push(rest + startOf(rest, 64, 65))
+            return true
+        }
+        if isOld return false
+        const range = rangePlace(code)
+        self.out.Push(range / 12600 + 129)
+        self.out.Push(range % 12600 / 1260 + 48)
+        self.out.Push(range % 1260 / 10 + 129)
+        self.out.Push(range % 10 + 48)
+        true
+    }
+
+    // Writes two signs that Japanese sets have in the places of ASCII.
+    fn putSign(&self, code u64) bool {
+        if code == 165 {
+            self.out.Push(92)
+            return true
+        }
+        if code == 8254 {
+            self.out.Push(126)
+            return true
+        }
+        false
+    }
+
+    fn putEucJp(&self, code u64) bool {
+        if self.putSign(code) return true
+        if isKatakana(code) {
+            self.out.Push(142)
+            self.out.Push(code - 65377 + 161)
+            return true
+        }
+        self.putPair(minus(code), 94, 161, 161)
+    }
+
+    fn putShiftJis(&self, code u64) bool {
+        if self.putSign(code) return true
+        if code == 128 {
+            self.out.Push(128)
+            return true
+        }
+        if isKatakana(code) {
+            self.out.Push(code - 65377 + 161)
+            return true
+        }
+        const place = self.placeOf(minus(code))
+        if place == 0 return false
+        const row = (place - 1) / 188
+        if row < 31 {
+            self.out.Push(row + 129)
+        } else {
+            self.out.Push(row + 193)
+        }
+        const rest = (place - 1) % 188
+        self.out.Push(rest + startOf(rest, 64, 65))
+        true
+    }
+
+    // Changes the mode of a text in ISO-2022-JP.
+    fn goTo(&self, mode mode) void {
+        if nameOf(self.mode) == nameOf(mode) return
+        self.out.Push(27)
+        self.out.AddText(nameOf(mode))
+        self.mode = copyMode(mode)
+    }
+
+    fn putModes(&self, code u64) bool {
+        if code < 128 return self.putAscii(code)
+        if code == 165 || code == 8254 {
+            self.goTo(.Roman)
+            return self.putSign(code)
+        }
+        var known = minus(code)
+        if isKatakana(code) {
+            known = fullKatakana(code)
+        }
+        const place = self.placeOf(known)
+        if place == 0 {
+            // What stands for it is in ASCII.
+            if nameOf(self.mode) == "$B" {
+                self.goTo(.Ascii)
+            }
+            return false
+        }
+        self.goTo(.Lead)
+        self.out.Push((place - 1) / 94 + 33)
+        self.out.Push((place - 1) % 94 + 33)
+        true
+    }
+
+    fn putAscii(&self, code u64) bool {
+        // These could change the mode.
+        if code == 14 || code == 15 || code == 27 return false
+        const isOther = code == 92 || code == 126
+        if isOther || nameOf(self.mode) != "(J" {
+            self.goTo(.Ascii)
+        }
+        self.out.Push(code)
+        true
+    }
+}
+
+// Makes a writer for characters that come in pieces. For `replacement`, which
+// nobody should write, it writes UTF-8.
+fn NewEncoder(charset Charset) Encoder {
+    var out = Encoder {
+        Missing = 0
+        MarksMissing = false
+        kind = writtenKind(charset.kind)
+        places = octets.New()
+        far = octets.New()
+        mode = .Ascii
+        out = octets.New()
+    }
+    const table = tableOf(charset)
+    if table.IsEmpty() return out
+    out.places.Resize(131072, 0)
+    match charset.kind {
+        Big5: {
+            out.far.Resize(131072, 0)
+            // What comes before is an extension that others do not know.
+            out.fill(table, 5024, 65535)
+            out.prefer(table)
+        }
+        ShiftJis: {
+            // The places between are doubles of later ones.
+            out.fill(table, 0, 8271)
+            out.fill(table, 8836, 65535)
+        }
+        _: out.fill(table, 0, 65535)
+    }
+    out
+}
+
+fn writtenKind(kind kind) kind {
+    match kind {
+        Replacement: .Utf8
+        _: copyKind(kind)
+    }
+}
+
+methods Encoder {
+    // Notes the first place of each character between two places.
+    fn fill(&self, table octets.Octets, first u64, last u64) void {
+        const count = u64.From(table.Len()) / 3
+        var at = first
+        while at < count && at <= last {
+            const code = numberAt(table, at)
+            if code > 0 && self.placeOf(code) == 0 {
+                self.note(code, at)
+            }
+            at += 1
+        }
+    }
+
+    fn note(&self, code u64, place u64) void {
+        if code < 65536 {
+            self.places.SetBig(usize.From(code) * 2, place + 1, 2)
+            return
+        }
+        const rest = usize.From(code - 131072)
+        self.far.SetBig(rest * 2, place + 1, 2)
+    }
+
+    // For six characters the last place counts and not the first.
+    fn prefer(&self, table octets.Octets) void {
+        const count = u64.From(table.Len()) / 3
+        var at u64 = 5024
+        while at < count {
+            const code = numberAt(table, at)
+            if isDouble(code) {
+                self.note(code, at)
+            }
+            at += 1
+        }
+    }
+}
+
+fn isDouble(code u64) bool {
+    const isLine = code == 9552 || code == 9566 || code == 9569
+    isLine || code == 9578 || code == 21313 || code == 21317
+}
+
+fn placeIn(places octets.Octets, code u64) u64 {
+    const at = usize.From(code) * 2
+    if at + 2 > places.Len() return 0
+    places.Big(at, 2)
+}
+
+// Returns where the second byte starts to count, which skips byte 127.
+fn startOf(rest u64, low u64, high u64) u64 {
+    if rest < 63 return low
+    high
+}
+
+// Returns how a mode is chosen, after the sign for a change.
+fn nameOf(mode mode) String {
+    match mode {
+        Ascii: "(B"
+        Roman: "(J"
+        _: "$B"
+    }
+}
+
+fn isKatakana(code u64) bool {
+    isWithin(code, 65377, 65439)
+}
+
+// Japanese sets have only one of two signs that look the same.
+fn minus(code u64) u64 {
+    if code == 8722 return 65293
+    code
+}
+
+// Returns the bytes that some characters had before the standard changed, or 0.
+// Others still read them.
+fn oldChinese(code u64) u64 {
+    if isWithin(code, 59277, 59283) return 42713 + code - 59277
+    if code == 59284 || code == 59285 return 42732 + code - 59284
+    if code == 59286 return 42739
+    if !isWithin(code, 59422, 59492) return 0
+    const all = octets.FromText("/59422=65113/59430=65121/59435=65126/59436" +
+        "=65127/59442=65133/59459=65150/59476=65168/59492=65184/")
+    lookUp(all, code)
+}
+
+// Finds a number in a list such as `/1=2/3=4/`, or returns 0.
+fn lookUp(all octets.Octets, code u64) u64 {
+    const wanted = octets.FromText("/" + format.U64(code) + "=")
+    const start = all.FindPart(wanted, 0) else {
+        return 0
+    }
+    var from = start + wanted.Len()
+    const found = parse.U64(upTo(all, &from, 47)) else {
+        return 0
+    }
+    found
+}
+
+// Returns the wide form of a narrow Japanese letter.
+fn fullKatakana(code u64) u64 {
+    const all = octets.FromText("。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタ" +
+        "チツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜")
+    codeAt(all, usize.From(code - 65377) * 3, 3)
+}
+
+fn sizeAt(byte u64) usize {
+    if byte < 128 return 1
+    if byte < 224 return 2
+    if byte < 240 return 3
+    4
+}
+
+// Returns the character at a place of a text in UTF-8.
+fn codeAt(data octets.Octets, start usize, size usize) u64 {
+    if size == 1 return data.At(start)
+    var out = data.At(start) % 32
+    if size == 3 {
+        out = data.At(start) % 16
+    }
+    if size == 4 {
+        out = data.At(start) % 8
+    }
+    var at = start + 1
+    while at < start + size {
+        out = out * 64 + data.At(at) % 64
+        at += 1
+    }
+    out
+}
